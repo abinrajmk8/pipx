@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from pipx.constants import COMPLETION_SECTIONS, MAN_SECTIONS
+from pipx.constants import COMPLETION_SECTIONS, EXIT_CODE_OK, MAN_SECTIONS, ExitCode
 
 __lazy_modules__ = [
     "contextlib",
@@ -20,11 +20,12 @@ from pipx.commands.common import drop_links_taken_over, get_venv_package_infos, 
 from pipx.commands.transaction import missing_reinstall_venvs, reinstall_metadata
 from pipx.commands.uninstall import UninstallData, uninstall_all
 from pipx.paths import CTX
-from pipx.result import OperationData, OperationResult, OutputMessage, OutputStream
+from pipx.result import OperationData, OperationError, OperationResult, OutputLevel, OutputMessage, OutputStream
 from pipx.trash import rmdir
 from pipx.venv import Venv
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
     from pipx.pipx_metadata_file import PipxMetadata
@@ -48,7 +49,8 @@ def reset(
     :param dry_run: list what would be removed without removing it.
     :returns: the result listing the packages and the paths removed.
     """
-    targets: Final[tuple[Path, ...]] = tuple(
+    # Uninstall can create the trash directory, so check each path when cleanup reaches it.
+    targets: Final[Iterator[Path]] = (
         target
         for target in (
             CTX.venvs,
@@ -86,18 +88,28 @@ def reset(
     uninstalled: Final[OperationResult[UninstallData]] = uninstall_all(
         venv_container, local_bin_dir, local_man_dir, verbose=verbose
     )
-    removed: Final[tuple[str, ...]] = tuple(str(target) for target in targets if _remove(target))
+    removed: Final[list[str]] = []
+    errors: Final[list[OperationError]] = list(uninstalled.errors)
+    messages: Final[list[OutputMessage]] = list(uninstalled.messages)
+    for target in targets:
+        if _remove(target):
+            removed.append(str(target))
+        else:
+            error = OperationError(code="reset_removal_failed", message=f"Failed to remove {target} during reset.")
+            errors.append(error)
+            messages.append(OutputMessage(text=error.message, stream=OutputStream.STDERR, level=OutputLevel.ERROR))
+    if not errors:
+        messages.append(OutputMessage(text=f"pipx is back to a fresh install under {CTX.home}."))
     return OperationResult(
         command=("reset",),
         data=ResetData(
             packages=tuple(package.environment for package in uninstalled.data.packages),
-            removed=removed,
+            removed=tuple(removed),
         ),
-        messages=(
-            *uninstalled.messages,
-            OutputMessage(text=f"pipx is back to a fresh install under {CTX.home}.", stream=OutputStream.STDOUT),
-        ),
-        exit_code=uninstalled.exit_code,
+        messages=tuple(messages),
+        exit_code=ExitCode(1) if errors else EXIT_CODE_OK,
+        errors=tuple(errors),
+        succeeded=bool(removed or uninstalled.data.packages),
     )
 
 
@@ -142,19 +154,26 @@ class ResetData(OperationData):
 
 
 def _remove(target: Path) -> bool:
-    if target == CTX.logs:
-        # this command logs into one of these files, and Windows refuses to unlink a file it holds open
-        for entry in target.iterdir():
-            if entry == CTX.log_file:
-                continue
-            if entry.is_dir():
-                rmdir(entry, safe_rm=False)
-            else:
-                with suppress(OSError):
-                    entry.unlink()
-        return True
-    rmdir(target, safe_rm=False)
-    return not target.is_dir()
+    if target != CTX.logs:
+        rmdir(target, safe_rm=False)
+        return not target.is_dir()
+    try:
+        _clear_old_logs(target)
+        return all(entry == CTX.log_file for entry in target.iterdir())
+    except OSError:
+        return False
+
+
+def _clear_old_logs(directory: Path) -> None:
+    # Windows refuses to unlink the log file this command holds open.
+    for entry in directory.iterdir():
+        if entry == CTX.log_file:
+            continue
+        if entry.is_dir():
+            rmdir(entry, safe_rm=False)
+        else:
+            with suppress(OSError):
+                entry.unlink()
 
 
 __all__ = [
